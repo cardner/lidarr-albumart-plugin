@@ -1,5 +1,7 @@
 <Project>
   <PropertyGroup>
+    <!-- net8.0 for Lidarr 3, net10.0 for Lidarr 4. local/lidarr-ref must hold the matching assemblies. -->
+    <PluginFramework Condition="'$(PluginFramework)' == ''">net8.0</PluginFramework>
     <PlatformTarget>AnyCPU</PlatformTarget>
     <TargetLatestRuntimePatch>true</TargetLatestRuntimePatch>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>

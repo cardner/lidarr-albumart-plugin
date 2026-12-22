@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>$(PluginFramework)</TargetFramework>
     <RootNamespace>NzbDrone.Core.Plugins.AlbumArt</RootNamespace>
     <AssemblyName>Lidarr.Plugin.AlbumArt</AssemblyName>
     <Nullable>enable</Nullable>

@@ -58,10 +58,18 @@ public sealed class AlbumArtLibraryScan : ScheduledTaskBase<AlbumArtSettings>, I
     {
         ArgumentNullException.ThrowIfNull(command);
 
+        var settings = ResolveSettings();
+        var preview = settings.PreviewMissing ? new MissingArtworkPreview() : null;
+        var options = settings.ToOptions() with
+        {
+            DryRun = command.DryRun || settings.DryRun || settings.PreviewMissing
+        };
+        var optimizeArtistImages = settings.OptimizeArtistImages && preview is null;
         var artists = command.ArtistId is > 0
             ? [_artistService.GetArtist(command.ArtistId.Value)]
-            : _artistService.GetAllArtists().Where(artist => artist.Monitored).ToList();
-        var (options, optimizeArtistImages) = ResolveConfiguration(command.DryRun);
+            : _artistService.GetAllArtists()
+                .Where(artist => artist.Monitored || settings.IncludeUnmonitored)
+                .ToList();
         var albumCounters = new ScanCounters();
         var artistCounters = new ScanCounters();
         var unresolvedAlbums = new List<string>();
@@ -76,7 +84,7 @@ public sealed class AlbumArtLibraryScan : ScheduledTaskBase<AlbumArtSettings>, I
                 }
 
                 var albums = _albumService.GetAlbumsByArtistMetadataId(artist.ArtistMetadataId)
-                    .Where(value => value.Monitored)
+                    .Where(value => value.Monitored || settings.IncludeUnmonitored)
                     .ToList();
                 var trackFilesByAlbum = albums.ToDictionary(
                     album => album.Id,
@@ -106,13 +114,43 @@ public sealed class AlbumArtLibraryScan : ScheduledTaskBase<AlbumArtSettings>, I
                             album.Id,
                             effectiveArtistPath,
                             trackFilesByAlbum);
+                    var trackPaths = trackFiles.Select(file => file.Path).ToList();
                     var directoryResolution = AlbumDirectoryResolver.Resolve(
-                        trackFiles.Select(file => file.Path),
+                        trackPaths,
                         effectiveArtistPath,
                         rootFolderPath,
                         artistDirectoryExclusive,
                         artistNames);
+                    var split = settings.CoverSplitAlbums
+                        ? AlbumDirectoryResolver.ResolveSplit(
+                            trackPaths,
+                            directoryResolution,
+                            effectiveArtistPath,
+                            rootFolderPath,
+                            artistNames,
+                            directory => HoldsOnlyAlbum(directory, album.Id, trackFilesByAlbum))
+                        : null;
+                    if (split is not null)
+                    {
+                        directoryResolution = new AlbumDirectoryResolution(
+                            split.Directories,
+                            split.Rejections.Count > 0 ? string.Join("; ", split.Rejections) : null);
+                    }
+
                     var directories = directoryResolution.Directories;
+                    if (preview is not null)
+                    {
+                        PreviewAlbum(
+                            preview,
+                            album,
+                            artist.Name,
+                            trackPaths,
+                            directoryResolution,
+                            split is not null,
+                            options);
+                        continue;
+                    }
+
                     if (!directoryResolution.HasSafeTarget)
                     {
                         albumCounters.RecordUnsafePath();
@@ -129,10 +167,22 @@ public sealed class AlbumArtLibraryScan : ScheduledTaskBase<AlbumArtSettings>, I
                     var unresolved = ProcessAlbum(
                         album,
                         artist.Name,
-                        trackFiles.Select(file => file.Path).ToList(),
+                        trackPaths,
                         directories,
+                        split is not null,
                         options,
                         albumCounters);
+                    if (split is { Rejections.Count: > 0 })
+                    {
+                        unresolved = true;
+                        albumCounters.RecordUnsafePath();
+                        _logger.Warn(
+                            "AlbumArt scan skipped some folders of split albumId={0} album='{1}': {2}",
+                            album.Id,
+                            album.Title,
+                            directoryResolution.RejectionReason);
+                    }
+
                     artistHasUnresolvedAlbums |= unresolved;
                     if (unresolved)
                     {
@@ -158,6 +208,13 @@ public sealed class AlbumArtLibraryScan : ScheduledTaskBase<AlbumArtSettings>, I
                 albumCounters.RecordFailure();
                 _logger.Warn(exception, "AlbumArt scan failed for artistId={0} artist='{1}'; continuing.", artist.Id, artist.Name);
             }
+        }
+
+        if (preview is not null)
+        {
+            command.ResultMessage = preview.Summary(albumCounters.Failed);
+            _logger.Info("AlbumArt missing artwork preview complete: {0}", command.ResultMessage);
+            return;
         }
 
         var unresolvedSummary = string.Join(", ", unresolvedAlbums.Take(25));
@@ -217,6 +274,104 @@ public sealed class AlbumArtLibraryScan : ScheduledTaskBase<AlbumArtSettings>, I
         return !shared;
     }
 
+    private bool HoldsOnlyAlbum(
+        string directory,
+        int albumId,
+        IReadOnlyDictionary<int, List<TrackFile>> trackFilesByAlbum)
+    {
+        // The database query covers every artist and unmonitored albums. The
+        // loaded files also catch equivalent spellings of the same folder.
+        return !_mediaFileService.GetFilesWithBasePath(directory)
+                   .Any(file => file.AlbumId != albumId && File.Exists(file.Path)) &&
+               !trackFilesByAlbum
+                   .Where(entry => entry.Key != albumId)
+                   .SelectMany(entry => GetTrackDirectories(entry.Value))
+                   .Any(other => AlbumDirectoryResolver.IsSameOrDescendant(other, directory));
+    }
+
+    private void PreviewAlbum(
+        MissingArtworkPreview preview,
+        Album album,
+        string artistName,
+        IReadOnlyList<string> trackPaths,
+        AlbumDirectoryResolution resolution,
+        bool coverEveryDirectory,
+        CoverArtOptions options)
+    {
+        preview.Checked++;
+        var name = $"{artistName} — {album.Title}";
+        if (resolution.RejectionReason is not null)
+        {
+            preview.Unsafe.Add(name);
+            _logger.Info(
+                "AlbumArt preview: albumId={0} album='{1}' status='unsafe folder' reason='{2}'",
+                album.Id,
+                name,
+                resolution.RejectionReason);
+        }
+
+        if (!resolution.HasSafeTarget)
+        {
+            return;
+        }
+
+        var context = CreateContext(album, artistName, trackPaths);
+        var sidecarOptions = options with { CreateMissingCover = false };
+        var missing = new List<string>();
+        foreach (var directory in resolution.Directories)
+        {
+            using var sidecar = _resolver.Resolve(directory, context, sidecarOptions);
+            if (sidecar is null)
+            {
+                missing.Add(directory);
+            }
+        }
+
+        var hasSidecar = missing.Count < resolution.Directories.Count;
+        if (missing.Count == 0 || (hasSidecar && !coverEveryDirectory))
+        {
+            return;
+        }
+
+        string? source = null;
+        string reason;
+        if (!options.CreateMissingCover)
+        {
+            reason = "Create missing album covers is off";
+        }
+        else if (hasSidecar)
+        {
+            source = "another folder of this album";
+            reason = $"available from {source}";
+        }
+        else
+        {
+            using var artwork = _resolver.Resolve(missing[0], context, options);
+            source = artwork?.SourceKind.ToString();
+            reason = source is not null
+                ? $"available from {source}"
+                : $"no artwork found; {context.Diagnostics.Summary}";
+        }
+
+        (source is null ? preview.Unavailable : preview.Available).Add(name);
+        _logger.Info(
+            "AlbumArt preview: albumId={0} album='{1}' status='missing artwork' folders='{2}' reason='{3}'",
+            album.Id,
+            name,
+            string.Join("', '", missing),
+            reason);
+    }
+
+    private static AlbumArtworkLookupContext CreateContext(
+        Album album,
+        string artistName,
+        IReadOnlyList<string> trackPaths)
+    {
+        var release = album.AlbumReleases.Value.FirstOrDefault(value => value.Monitored) ??
+                      album.AlbumReleases.Value.FirstOrDefault();
+        return new AlbumArtworkLookupContext(album, release, trackPaths, artistName);
+    }
+
     private static IReadOnlyList<string> GetTrackDirectories(IEnumerable<TrackFile>? files)
     {
         return (files ?? [])
@@ -231,6 +386,7 @@ public sealed class AlbumArtLibraryScan : ScheduledTaskBase<AlbumArtSettings>, I
         string artistName,
         IReadOnlyList<string> trackPaths,
         IReadOnlyList<string> directories,
+        bool coverEveryDirectory,
         CoverArtOptions options,
         ScanCounters counters)
     {
@@ -240,10 +396,9 @@ public sealed class AlbumArtLibraryScan : ScheduledTaskBase<AlbumArtSettings>, I
             return true;
         }
 
-        var release = album.AlbumReleases.Value.FirstOrDefault(value => value.Monitored) ??
-                      album.AlbumReleases.Value.FirstOrDefault();
-        var context = new AlbumArtworkLookupContext(album, release, trackPaths, artistName);
-        var foundSidecar = false;
+        var context = CreateContext(album, artistName, trackPaths);
+        string? sidecarDirectory = null;
+        var missingDirectories = new List<string>();
         var failed = false;
 
         foreach (var directory in directories)
@@ -254,10 +409,11 @@ public sealed class AlbumArtLibraryScan : ScheduledTaskBase<AlbumArtSettings>, I
                 options with { CreateMissingCover = false });
             if (artwork is null)
             {
+                missingDirectories.Add(directory);
                 continue;
             }
 
-            foundSidecar = true;
+            sidecarDirectory ??= directory;
             var result = _processor.ProcessSidecar(
                 artwork.Path!,
                 directory,
@@ -267,47 +423,68 @@ public sealed class AlbumArtLibraryScan : ScheduledTaskBase<AlbumArtSettings>, I
             failed |= result.Outcome == CoverArtOutcome.Failed;
         }
 
-        if (foundSidecar)
+        if (missingDirectories.Count == 0 || (sidecarDirectory is not null && !coverEveryDirectory))
         {
             return failed;
         }
 
-        var targetDirectory = directories[0];
-        using var fallback = _resolver.Resolve(targetDirectory, context, options);
+        if (sidecarDirectory is not null && !options.CreateMissingCover)
+        {
+            counters.Record(new CoverArtResult(CoverArtOutcome.NoArtwork));
+            return true;
+        }
+
+        // Resolve once: a split album reuses artwork already in one of its own
+        // folders before trying the other sources.
+        using var fallback = _resolver.Resolve(
+            sidecarDirectory ?? directories[0],
+            context,
+            options);
         if (fallback is null)
         {
             counters.Record(new CoverArtResult(CoverArtOutcome.NoArtwork));
             return true;
         }
 
-        CoverArtResult fallbackResult;
-        if (options.DryRun && fallback.Path is null && fallback.Data is { Length: 0 })
+        IReadOnlyList<string> targets = coverEveryDirectory ? missingDirectories : [directories[0]];
+        foreach (var target in targets)
         {
-            fallbackResult = new CoverArtResult(
+            var result = ProcessFallback(fallback, target, options);
+            counters.Record(result);
+            failed |= result.Outcome == CoverArtOutcome.Failed;
+        }
+
+        return failed;
+    }
+
+    private CoverArtResult ProcessFallback(
+        ResolvedArtwork artwork,
+        string directory,
+        CoverArtOptions options)
+    {
+        if (options.DryRun && artwork.Path is null && artwork.Data is { Length: 0 })
+        {
+            return new CoverArtResult(
                 CoverArtOutcome.WouldOptimize,
-                SourcePath: fallback.Description,
-                DestinationPath: Path.Combine(targetDirectory, ArtworkProfile.Album.NormalizedFileName),
-                SourceKind: fallback.SourceKind);
+                SourcePath: artwork.Description,
+                DestinationPath: Path.Combine(directory, ArtworkProfile.Album.NormalizedFileName),
+                SourceKind: artwork.SourceKind);
         }
-        else
-        {
-            fallbackResult = fallback.Path is not null
-                ? _processor.ProcessSource(
-                    fallback.Path,
-                    targetDirectory,
-                    options,
-                    ArtworkProfile.Album,
-                    fallback.SourceKind)
-                : _processor.ProcessData(
-                    fallback.Data ?? [],
-                    fallback.Description,
-                    targetDirectory,
-                    options,
-                    ArtworkProfile.Album,
-                    fallback.SourceKind);
-        }
-        counters.Record(fallbackResult);
-        return fallbackResult.Outcome == CoverArtOutcome.Failed;
+
+        return artwork.Path is not null
+            ? _processor.ProcessSource(
+                artwork.Path,
+                directory,
+                options,
+                ArtworkProfile.Album,
+                artwork.SourceKind)
+            : _processor.ProcessData(
+                artwork.Data ?? [],
+                artwork.Description,
+                directory,
+                options,
+                ArtworkProfile.Album,
+                artwork.SourceKind);
     }
 
     private CoverArtResult ProcessDirectory(
@@ -377,7 +554,7 @@ public sealed class AlbumArtLibraryScan : ScheduledTaskBase<AlbumArtSettings>, I
         }
     }
 
-    private (CoverArtOptions Options, bool OptimizeArtistImages) ResolveConfiguration(bool commandDryRun)
+    private AlbumArtSettings ResolveSettings()
     {
         try
         {
@@ -385,12 +562,9 @@ public sealed class AlbumArtLibraryScan : ScheduledTaskBase<AlbumArtSettings>, I
                 .Select(definition => definition.Settings)
                 .OfType<AlbumArtSettings>()
                 .FirstOrDefault();
-
             if (notificationSettings is not null)
             {
-                return (
-                    notificationSettings.ToOptions() with { DryRun = commandDryRun || notificationSettings.DryRun },
-                    notificationSettings.OptimizeArtistImages);
+                return notificationSettings;
             }
         }
         catch (Exception exception)
@@ -398,10 +572,36 @@ public sealed class AlbumArtLibraryScan : ScheduledTaskBase<AlbumArtSettings>, I
             _logger.Warn(exception, "AlbumArt scan could not resolve Connect settings; using Metadata settings.");
         }
 
-        var settings = Settings ?? new AlbumArtSettings();
-        return (
-            settings.ToOptions() with { DryRun = commandDryRun || settings.DryRun },
-            settings.OptimizeArtistImages);
+        return Settings ?? new AlbumArtSettings();
+    }
+
+    private sealed class MissingArtworkPreview
+    {
+        private const int MaxListed = 25;
+
+        public int Checked { get; set; }
+
+        public List<string> Available { get; } = [];
+
+        public List<string> Unavailable { get; } = [];
+
+        public List<string> Unsafe { get; } = [];
+
+        public string Summary(int failed)
+        {
+            return $"preview only, nothing was changed: {Checked} albums checked, {failed} failed" +
+                   Describe("missing, artwork available", Available) +
+                   Describe("missing, no artwork found", Unavailable) +
+                   Describe("unsafe folders", Unsafe) +
+                   "; see the log for every album and reason";
+        }
+
+        private static string Describe(string label, List<string> albums)
+        {
+            var listed = string.Join(", ", albums.Take(MaxListed));
+            var more = albums.Count > MaxListed ? $", and {albums.Count - MaxListed} more" : string.Empty;
+            return $"; {label}: {albums.Count}" + (albums.Count > 0 ? $" ({listed}{more})" : string.Empty);
+        }
     }
 
     private sealed class ScanCounters

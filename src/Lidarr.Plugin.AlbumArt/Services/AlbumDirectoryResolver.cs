@@ -11,8 +11,77 @@ public sealed record AlbumDirectoryResolution(
     public bool HasSafeTarget => Directories.Count > 0;
 }
 
+public sealed record SplitDirectoryResolution(
+    IReadOnlyList<string> Directories,
+    IReadOnlyList<string> Rejections);
+
 public static partial class AlbumDirectoryResolver
 {
+    /// <summary>
+    /// Validates each track folder on its own for albums stored in several
+    /// unrelated folders. Returns null when the album is not split, including
+    /// ordinary multi-disc albums that share one album folder.
+    /// </summary>
+    public static SplitDirectoryResolution? ResolveSplit(
+        IEnumerable<string> trackPaths,
+        AlbumDirectoryResolution resolution,
+        string? artistPath,
+        string? rootFolderPath,
+        IReadOnlyList<string>? artistNames,
+        Func<string, bool> isExclusive)
+    {
+        ArgumentNullException.ThrowIfNull(trackPaths);
+        ArgumentNullException.ThrowIfNull(resolution);
+        ArgumentNullException.ThrowIfNull(isExclusive);
+
+        // Compare exact names: folders that differ only in punctuation are
+        // separate on disk and each needs its own cover.
+        var trackDirectories = GetTrackDirectories(trackPaths)
+            .Distinct(PathComparer)
+            .ToList();
+        if (trackDirectories.Count < 2)
+        {
+            return null;
+        }
+
+        // A common parent is a real album folder unless it is an artist folder.
+        // Self-titled albums share the artist's name, so disc folders keep it.
+        var normalizedArtistPath = NormalizeDirectory(artistPath);
+        if (resolution.Directories.Any(directory =>
+                trackDirectories.All(track => IsExactlySameOrInside(track, directory))) &&
+            (trackDirectories.All(IsNumberedDiscDirectory) ||
+             !resolution.Directories.Any(directory =>
+                 IsArtistFolder(directory, normalizedArtistPath, artistNames))))
+        {
+            return null;
+        }
+
+        var normalizedRootPath = NormalizeDirectory(rootFolderPath);
+        var directories = new List<string>();
+        var rejections = new List<string>();
+        foreach (var directory in trackDirectories)
+        {
+            var exclusive = isExclusive(directory);
+            var rejection = GetRejectionCause(
+                directory,
+                [directory],
+                normalizedArtistPath,
+                normalizedRootPath,
+                exclusive,
+                artistNames) ?? (exclusive ? null : "shared by multiple albums");
+            if (rejection is null)
+            {
+                directories.Add(directory);
+            }
+            else
+            {
+                rejections.Add($"'{directory}' rejected: {rejection}");
+            }
+        }
+
+        return new SplitDirectoryResolution(directories, rejections);
+    }
+
     public static AlbumDirectoryResolution Resolve(
         IEnumerable<string> trackPaths,
         string? artistPath = null,
@@ -24,10 +93,7 @@ public static partial class AlbumDirectoryResolver
 
         var normalizedArtistPath = NormalizeDirectory(artistPath);
         var normalizedRootPath = NormalizeDirectory(rootFolderPath);
-        var trackDirectories = trackPaths
-            .Where(path => !string.IsNullOrWhiteSpace(path))
-            .Select(path => NormalizeDirectory(Path.GetDirectoryName(path)))
-            .OfType<string>()
+        var trackDirectories = GetTrackDirectories(trackPaths)
             .DistinctBy(GetComparisonKey, PathComparer)
             .ToList();
 
@@ -131,6 +197,41 @@ public static partial class AlbumDirectoryResolver
     {
         var normalized = NormalizeDirectory(path);
         return normalized is null ? null : GetComparisonKey(normalized);
+    }
+
+    private static IEnumerable<string> GetTrackDirectories(IEnumerable<string> trackPaths)
+    {
+        return trackPaths
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(path => NormalizeDirectory(Path.GetDirectoryName(path)))
+            .OfType<string>();
+    }
+
+    private static bool IsArtistFolder(
+        string directory,
+        string? artistPath,
+        IReadOnlyList<string>? artistNames)
+    {
+        var folderName = Path.GetFileName(directory);
+        return IsSamePath(directory, artistPath) ||
+               AreEquivalentArtistFolders(directory, artistPath) ||
+               (artistNames ?? []).Any(name => AreEquivalentArtistNames(folderName, name));
+    }
+
+    private static bool IsExactlySameOrInside(string directory, string parent)
+    {
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        return string.Equals(directory, parent, comparison) ||
+               directory.StartsWith(
+                   Path.TrimEndingDirectorySeparator(parent) + Path.DirectorySeparatorChar,
+                   comparison);
+    }
+
+    private static bool IsNumberedDiscDirectory(string directory)
+    {
+        return NumberedDiscRegex().IsMatch(Path.GetFileName(directory));
     }
 
     private static string? GetRejectionCause(
@@ -525,6 +626,9 @@ public static partial class AlbumDirectoryResolver
 
     [GeneratedRegex(@"\b(the|a|an|and|featuring|feat|ft)\b", RegexOptions.IgnoreCase)]
     private static partial Regex ArticleRegex();
+
+    [GeneratedRegex(@"^(cd|dis[ck])[\s._#-]*\d+", RegexOptions.IgnoreCase)]
+    private static partial Regex NumberedDiscRegex();
 
     [GeneratedRegex(@"\s+")]
     private static partial Regex WhitespaceRegex();

@@ -28,6 +28,7 @@ album folders before external providers.
 - Includes dry-run mode
 - Provides a scheduled/manual library scan for existing album and artist art
 - Does not rewrite embedded artwork in audio files
+- Optionally creates full `artist.nfo` files, and missing backdrops, for artists that lack them
 
 ## Requirements
 
@@ -102,6 +103,46 @@ one of the folders is reused before any other source, and existing artwork is
 never replaced by a sibling's. Each folder must pass the path checks below on its
 own and hold no other album, monitored or not; folders that fail are skipped and
 reported. Multi-disc albums still get one cover in their shared album folder.
+
+## Full artist.nfo files
+
+Lidarr's own Kodi export writes a short `artist.nfo` and overwrites whatever is
+there. This optional entry writes the full Jellyfin-style layout instead:
+biography, dates, country, genres, styles, MusicBrainz ID, image paths, and the
+album list. [Media Ferry](https://github.com/cardner/media-ferry) reads the
+MusicBrainz ID and the backdrop when it syncs a Zune HD.
+
+1. In **Settings → Metadata**, turn off **Artist Metadata** under **Kodi (XBMC) /
+   Emby**, or it will overwrite these files. The task result warns if it is on.
+2. Open **Artist NFO (full)**, turn it on, and save. It is off by default.
+3. Run **Artist Nfo** from **System → Tasks**, or wait for the schedule. Imports
+   also queue a run for the imported artist.
+
+| Setting | Default | Description |
+|---|---:|---|
+| Scan interval | 1440 minutes | How often to look for artists without a file |
+| Replace Lidarr's short files | Off | Replaces only files in the Kodi export's format and keeps the old one as `artist.nfo.bak` |
+| Add missing backdrops | Off | Saves Lidarr's fanart as `backdrop.jpg` when the folder has no backdrop or fanart |
+| Preview only | Off | Logs what would be written, without lookups or changes |
+| Artwork path mapping | Empty | Advanced `LidarrPath=OtherPath`, such as `/Music=/volume1/Music`, for image paths inside the file |
+
+Any other existing `artist.nfo` is never changed. Artists without music files or
+a folder inside the library root are skipped. **Artist path mappings** from the
+Album Art Optimizer connection also apply here.
+
+Albums, genres, and running time come from each `album.nfo`, then from Lidarr.
+Dates, country, and styles come from MusicBrainz. If a lookup fails, nothing is
+written and the next run tries again. Lookups are rate limited, so a first run
+takes a few seconds per missing artist.
+
+The biography comes from TheAudioDB, then the introduction of the English
+Wikipedia article that MusicBrainz links to through Wikidata, then Lidarr.
+Artists are matched by ID, never by name. Wikipedia text is available under
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+
+As of December 2026, TheAudioDB's firewall refuses requests that identify
+themselves as Lidarr. The plugin then stops asking, uses the other sources,
+leaves out the TheAudioDB ID, and reports this in the task result.
 
 ## Missing artwork lookup
 

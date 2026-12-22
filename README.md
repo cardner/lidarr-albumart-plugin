@@ -74,9 +74,34 @@ restoring that backup.
 | Discogs release overrides | Empty | Optional `LidarrAlbumId=DiscogsReleaseId` mappings, one per line or comma-separated |
 | Artist path mappings | Empty | Advanced one-per-line `LidarrArtistName=FolderName` or `LidarrArtistName=/absolute/path` mappings |
 | Dry run | Off | Logs intended changes without writing or deleting |
+| Cover split albums | Off | Library scan writes `cover.jpg` to each folder of an album stored in several folders |
+| Include unmonitored | Off | Library scan also covers unmonitored artists and albums that have files |
+| Preview missing artwork | Off | Library scan only lists albums without artwork and why; no files or tags change |
 
 The scheduled scan uses the first Album Art Optimizer connection's processing
 settings. Its Metadata entry supplies the scan interval.
+
+Set the last three options on the same connection. They affect only the library
+scan, not imports.
+
+### Finding missing artwork in an existing library
+
+1. Turn on **Preview missing artwork**, plus **Cover split albums** or **Include
+   unmonitored** if you want them, and run **Album Art Scan** from
+   **System → Tasks**. The completion message summarizes the result, and the
+   Lidarr log lists every album with its reason at Info level. The preview reads
+   embedded artwork and contacts Cover Art Archive and Discogs when those sources
+   are enabled. It does not download Lidarr covers, so an album listed as
+   available from Lidarr can still miss during a real scan.
+2. Turn the preview off and run the scan again to create the covers. While the
+   preview is on, scheduled scans change nothing.
+
+**Cover split albums** handles an album whose tracks are in unrelated folders,
+such as `/Music/Artist/Album` and `/Music/Other/Artist/Album`. Artwork already in
+one of the folders is reused before any other source, and existing artwork is
+never replaced by a sibling's. Each folder must pass the path checks below on its
+own and hold no other album, monitored or not; folders that fail are skipped and
+reported. Multi-disc albums still get one cover in their shared album folder.
 
 ## Missing artwork lookup
 

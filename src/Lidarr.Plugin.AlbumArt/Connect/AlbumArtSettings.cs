@@ -80,6 +80,15 @@ public sealed class AlbumArtSettings : IProviderConfig
     [FieldDefinition(16, Label = "Artist path mappings", Type = FieldType.Textbox, Advanced = true, HelpText = "Optional one-per-line mappings in LidarrArtistName=FolderName or LidarrArtistName=/absolute/path form.")]
     public string ArtistPathMappings { get; set; }
 
+    [FieldDefinition(17, Label = "Cover split albums", Type = FieldType.Checkbox, HelpText = "Library scan only. When an album's tracks are stored in several folders, write cover.jpg to each folder that holds no other album.")]
+    public bool CoverSplitAlbums { get; set; }
+
+    [FieldDefinition(18, Label = "Include unmonitored", Type = FieldType.Checkbox, HelpText = "Library scan only. Also scan unmonitored artists and albums that have files.")]
+    public bool IncludeUnmonitored { get; set; }
+
+    [FieldDefinition(19, Label = "Preview missing artwork", Type = FieldType.Checkbox, HelpText = "Library scan only. List albums without artwork and why in the log, without changing files or tags. Imports still process artwork.")]
+    public bool PreviewMissing { get; set; }
+
     public CoverArtOptions ToOptions()
     {
         return new CoverArtOptions(

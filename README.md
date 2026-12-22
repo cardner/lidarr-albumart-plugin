@@ -33,6 +33,7 @@ album folders before external providers.
 ## Requirements
 
 - Lidarr `3.1.2.4938` or newer on the `develop` or `nightly` branch
+  (Lidarr 3 uses the `net8.0` package and Lidarr 4 the `net10.0` one; Lidarr picks it)
 - Write access to the music library
 
 Plugin support is not available on Lidarr's stable branch. Back up Lidarr before
@@ -297,10 +298,12 @@ The release workflow builds and tests the plugin, then publishes:
 
 ```text
 Lidarr.Plugin.AlbumArt.1.0.0.net8.0.zip
+Lidarr.Plugin.AlbumArt.1.0.0.net10.0.zip
 ```
 
-The release must remain published (not draft), and its asset name must contain
-`net8.0.zip` for Lidarr's plugin installer to detect it.
+The release must remain published (not draft), and its asset names must
+contain `net8.0.zip` (Lidarr 3) and `net10.0.zip` (Lidarr 4) for Lidarr's plugin
+installer to detect them.
 
 ## Related projects
 

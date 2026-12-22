@@ -176,6 +176,12 @@ public sealed partial class ArtistNfoTask : ScheduledTaskBase<ArtistNfoSettings>
         var root = ResolveRootFolder(artist);
         var directory = ArtistPathMappingResolver.Resolve(ArtistIdentityResolver.GetNames(artist), root, mappings) ??
                         artist.Path;
+        var trackFiles = _mediaFileService.GetFilesByArtist(artist.Id);
+        if (!string.IsNullOrWhiteSpace(directory))
+        {
+            directory = FindMusicFolder(directory, trackFiles) ?? directory;
+        }
+
         if (string.IsNullOrWhiteSpace(directory) ||
             !Directory.Exists(directory) ||
             string.IsNullOrWhiteSpace(root) ||
@@ -198,8 +204,8 @@ public sealed partial class ArtistNfoTask : ScheduledTaskBase<ArtistNfoSettings>
             return Outcome.Existing;
         }
 
-        var files = _mediaFileService.GetFilesByArtist(artist.Id)
-            .Where(file => AlbumDirectoryResolver.IsSameOrDescendant(file.Path, directory) && File.Exists(file.Path))
+        var files = trackFiles
+            .Where(file => IsInside(file.Path, directory) && File.Exists(file.Path))
             .ToList();
         if (files.Count == 0)
         {
@@ -245,6 +251,35 @@ public sealed partial class ArtistNfoTask : ScheduledTaskBase<ArtistNfoSettings>
         _withoutAudioDb += details.AudioDbRefused ? 1 : 0;
         _logger.Info("Artist NFO {0} '{1}'", replace ? "replaced" : "created", target);
         return replace ? Outcome.Replaced : Outcome.Created;
+    }
+
+    /// <summary>
+    /// Lidarr's artist folder can be an empty twin of the one holding the music,
+    /// differing only in case or punctuation. Returns the folder with the music.
+    /// </summary>
+    private static string? FindMusicFolder(string directory, IReadOnlyList<TrackFile> files)
+    {
+        directory = Path.TrimEndingDirectorySeparator(directory);
+        if (files.Any(file => IsInside(file.Path, directory)))
+        {
+            return directory;
+        }
+
+        var depth = directory.Split(Path.DirectorySeparatorChar).Length;
+        return files
+            .Select(file => file.Path.Split(Path.DirectorySeparatorChar))
+            .Where(parts => parts.Length > depth)
+            .GroupBy(parts => string.Join(Path.DirectorySeparatorChar, parts.Take(depth)), StringComparer.Ordinal)
+            .OrderByDescending(group => group.Count())
+            .Select(group => group.Key)
+            .FirstOrDefault(folder => AlbumDirectoryResolver.IsSameOrDescendant(folder, directory));
+    }
+
+    private static bool IsInside(string path, string directory)
+    {
+        return path.StartsWith(
+            Path.TrimEndingDirectorySeparator(directory) + Path.DirectorySeparatorChar,
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
     }
 
     private ArtistNfoDocument BuildDocument(

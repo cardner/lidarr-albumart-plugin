@@ -32,6 +32,8 @@ internal sealed partial class ArtistDetailsClient : IArtistDetailsClient
     private const int MaxAttempts = 4;
     private const int MaxResponseBytes = 4 * 1024 * 1024;
 
+    private static readonly TimeSpan MaxRetryAfter = TimeSpan.FromMinutes(2);
+
     private readonly HttpClient _client;
     private readonly Action<TimeSpan> _wait;
     private readonly Logger _logger;
@@ -183,7 +185,7 @@ internal sealed partial class ArtistDetailsClient : IArtistDetailsClient
             return true;
         }
 
-        var spacing = TimeSpan.FromSeconds(0.5);
+        var spacing = TimeSpan.FromSeconds(1);
         var lookup = GetJson(WikidataUrl + item, spacing, out var wikidata);
         string? entityId = null;
         string? title = null;
@@ -234,11 +236,16 @@ internal sealed partial class ArtistDetailsClient : IArtistDetailsClient
     /// <summary>Plain-text extracts drop pronunciations but keep their punctuation, as in "Monk (; born 1917)".</summary>
     internal static string CleanIntro(string text)
     {
-        return EmptyParentheses().Replace(LeadingPunctuation().Replace(text, "("), string.Empty);
+        return EmptyParentheses().Replace(
+            TrailingPunctuation().Replace(LeadingPunctuation().Replace(text, "("), ")"),
+            string.Empty);
     }
 
     [GeneratedRegex(@"\((?:\s*[;,])+\s*")]
     private static partial Regex LeadingPunctuation();
+
+    [GeneratedRegex(@"(?:\s*[;,])+\s*\)")]
+    private static partial Regex TrailingPunctuation();
 
     [GeneratedRegex(@" ?\(\s*\)")]
     private static partial Regex EmptyParentheses();
@@ -293,6 +300,7 @@ internal sealed partial class ArtistDetailsClient : IArtistDetailsClient
             }
 
             string reason;
+            var retryAfter = TimeSpan.Zero;
             try
             {
                 using var response = _client.GetAsync(url).GetAwaiter().GetResult();
@@ -308,6 +316,7 @@ internal sealed partial class ArtistDetailsClient : IArtistDetailsClient
                 }
 
                 reason = $"status {(int)response.StatusCode}";
+                retryAfter = response.Headers.RetryAfter?.Delta ?? TimeSpan.Zero;
                 if (response.StatusCode != HttpStatusCode.TooManyRequests &&
                     (int)response.StatusCode < 500)
                 {
@@ -327,7 +336,14 @@ internal sealed partial class ArtistDetailsClient : IArtistDetailsClient
 
             if (attempt < MaxAttempts)
             {
-                _wait(TimeSpan.FromSeconds(3 * Math.Pow(2, attempt - 1)));
+                var backoff = TimeSpan.FromSeconds(3 * Math.Pow(2, attempt - 1));
+                if (retryAfter > MaxRetryAfter)
+                {
+                    _logger.Warn("Artist NFO lookup postponed: host='{0}' asked to wait {1}", host, retryAfter);
+                    return Lookup.Failed;
+                }
+
+                _wait(retryAfter > backoff ? retryAfter : backoff);
             }
             else
             {

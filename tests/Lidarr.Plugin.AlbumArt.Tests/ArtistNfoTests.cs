@@ -216,6 +216,31 @@ public sealed class ArtistNfoTests : IDisposable
         Assert.Empty(Directory.GetFiles(_root, "*artist.nfo*", SearchOption.AllDirectories));
     }
 
+    [Theory]
+    [InlineData("Fun", "Fun_")]
+    [InlineData("Jack\u2019s Mannequin", "Jack's Mannequin")]
+    public void File_goes_to_the_folder_with_the_music_not_an_empty_twin(string lidarrFolder, string musicFolder)
+    {
+        AddArtist(lidarrFolder);
+        AddTrack(1, $"{musicFolder}/Album");
+
+        Assert.Contains("1 created", Run(), StringComparison.Ordinal);
+
+        Assert.False(File.Exists(At($"{lidarrFolder}/artist.nfo")));
+        Assert.Single(XDocument.Load(At($"{musicFolder}/artist.nfo")).Root!.Elements("album"));
+        Assert.Contains("1 already present", Run(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Music_in_an_unrelated_folder_does_not_get_a_file()
+    {
+        AddArtist("Band");
+        AddTrack(1, "Someone Else/Album");
+
+        Assert.Contains("0 created", Run(), StringComparison.Ordinal);
+        Assert.Empty(Directory.GetFiles(_root, "artist.nfo", SearchOption.AllDirectories));
+    }
+
     [Fact]
     public void Artwork_connection_path_mapping_is_used()
     {
@@ -395,6 +420,7 @@ public sealed class ArtistNfoTests : IDisposable
     [Theory]
     [InlineData("Monk (; October 10, 1917) was", "Monk (October 10, 1917) was")]
     [InlineData("Band (; , ) is", "Band is")]
+    [InlineData("Tricot (Hepburn: toriko; ) is", "Tricot (Hepburn: toriko) is")]
     [InlineData("Band (UK) is; ok", "Band (UK) is; ok")]
     public void Wikipedia_leftover_punctuation_is_removed(string text, string expected)
     {

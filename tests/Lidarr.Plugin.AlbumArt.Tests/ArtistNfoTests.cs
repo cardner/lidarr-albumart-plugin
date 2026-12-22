@@ -281,6 +281,37 @@ public sealed class ArtistNfoTests : IDisposable
         Assert.Contains("backdrops: 0 added", Run(), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void Cached_fanart_is_found_when_the_artist_has_no_image_records()
+    {
+        AddArtist("Band").Metadata.Value.Images = [];
+        WriteJpeg(".lidarr/1.jpg");
+        AddTrack(1, "Band/Album");
+        File.WriteAllText(At("Band/artist.nfo"), "<artist />");
+        _settings.CreateBackdrop = true;
+        _settings.DryRun = true;
+
+        Assert.Contains("backdrops: 1 would be added", Run(), StringComparison.Ordinal);
+
+        Assert.False(File.Exists(At("Band/backdrop.jpg")));
+
+        _settings.DryRun = false;
+        Assert.Contains("backdrops: 1 added", Run(), StringComparison.Ordinal);
+        Assert.Equal(File.ReadAllBytes(At(".lidarr/1.jpg")), File.ReadAllBytes(At("Band/backdrop.jpg")));
+        Assert.Equal("<artist />", File.ReadAllText(At("Band/artist.nfo")));
+    }
+
+    [Fact]
+    public void No_backdrop_is_promised_without_fanart()
+    {
+        AddArtist("Band");
+        AddTrack(1, "Band/Album");
+        _settings.CreateBackdrop = true;
+        _settings.DryRun = true;
+
+        Assert.Contains("backdrops: 0 would be added", Run(), StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(true, 1)]
     [InlineData(false, 0)]

@@ -198,7 +198,7 @@ public sealed partial class ArtistNfoTask : ScheduledTaskBase<ArtistNfoSettings>
         var replace = exists && settings.ReplaceLidarrFiles && ArtistNfoDocument.IsLidarrExport(target);
         var needsBackdrop = settings.CreateBackdrop &&
                             FindImage(directory, BackdropRegex()) is null &&
-                            FindFanart(artist) is not null;
+                            (FindCachedFanart(artist) ?? FindRemoteFanart(artist)) is not null;
         if (exists && !replace && !needsBackdrop)
         {
             return Outcome.Existing;
@@ -214,7 +214,12 @@ public sealed partial class ArtistNfoTask : ScheduledTaskBase<ArtistNfoSettings>
 
         if (settings.DryRun)
         {
-            backdrops += needsBackdrop ? 1 : 0;
+            if (needsBackdrop)
+            {
+                backdrops++;
+                _logger.Info("Artist NFO preview: would add a backdrop to '{0}'", directory);
+            }
+
             if (exists && !replace)
             {
                 return Outcome.Existing;
@@ -410,24 +415,11 @@ public sealed partial class ArtistNfoTask : ScheduledTaskBase<ArtistNfoSettings>
 
     private bool SaveBackdrop(Artist artist, string directory)
     {
-        var fanart = FindFanart(artist)!;
         try
         {
-            var cached = _coverMapper.GetCoverPath(
-                artist.Id,
-                MediaCoverEntity.Artist,
-                MediaCoverTypes.Fanart,
-                fanart.Extension);
-            var data = !string.IsNullOrWhiteSpace(cached) && File.Exists(cached)
+            var data = FindCachedFanart(artist) is { } cached
                 ? File.ReadAllBytes(cached)
-                : null;
-            if (data is null &&
-                Uri.TryCreate(fanart.RemoteUrl ?? fanart.Url, UriKind.Absolute, out var uri) &&
-                uri.Scheme == Uri.UriSchemeHttps &&
-                !uri.IsLoopback)
-            {
-                data = _downloader.Download(uri.AbsoluteUri);
-            }
+                : _downloader.Download(FindRemoteFanart(artist)!);
 
             if (data is null || data.Length == 0)
             {
@@ -456,9 +448,29 @@ public sealed partial class ArtistNfoTask : ScheduledTaskBase<ArtistNfoSettings>
         }
     }
 
-    private static NzbDrone.Core.MediaCover.MediaCover? FindFanart(Artist artist)
+    /// <summary>
+    /// Lidarr can hold cached images for an artist whose image list is empty, and
+    /// its own pages then use the cache. So look for the file, not the list entry.
+    /// </summary>
+    private string? FindCachedFanart(Artist artist)
     {
-        return artist.Metadata?.Value?.Images?.FirstOrDefault(image => image.CoverType == MediaCoverTypes.Fanart);
+        return new[] { ".jpg", ".png", ".jpeg" }
+            .Select(extension => _coverMapper.GetCoverPath(
+                artist.Id,
+                MediaCoverEntity.Artist,
+                MediaCoverTypes.Fanart,
+                extension))
+            .FirstOrDefault(path => !string.IsNullOrWhiteSpace(path) && File.Exists(path));
+    }
+
+    private static string? FindRemoteFanart(Artist artist)
+    {
+        var fanart = artist.Metadata?.Value?.Images?.FirstOrDefault(image => image.CoverType == MediaCoverTypes.Fanart);
+        return Uri.TryCreate(fanart?.RemoteUrl ?? fanart?.Url, UriKind.Absolute, out var uri) &&
+               uri.Scheme == Uri.UriSchemeHttps &&
+               !uri.IsLoopback
+            ? uri.AbsoluteUri
+            : null;
     }
 
     private static string? FindImage(string directory, Regex pattern)
